@@ -1,0 +1,2 @@
+#!/bin/sh
+cd "$(dirname "$0")" && docker compose up -d --build && printf "\n  GhostPath is live -> http://localhost:8080\n\n"

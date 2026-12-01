@@ -1,0 +1,16 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: gp, POSTGRES_PASSWORD: gp, POSTGRES_DB: gp }
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U gp"], interval: 2s, retries: 20 }
+  api:
+    build: ./backend
+    environment: { DATABASE_URL: "postgres://gp:gp@db:5432/gp?sslmode=disable" }
+    depends_on: { db: { condition: service_healthy } }
+  web:
+    build: ./frontend
+    ports: ["8080:80"]
+    depends_on: [api]
+volumes:
+  pgdata:
