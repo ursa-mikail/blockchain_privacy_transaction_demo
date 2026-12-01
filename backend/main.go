@@ -19,7 +19,10 @@ var db *sql.DB
 
 const RING = 5
 
-type Node struct{ ID, Label, Kind, Pub string }
+type Node struct {
+	ID, Label, Kind, Pub string
+	Chain, Secret        [][2]string
+}
 type Edge struct {
 	From, To, Prim string
 	Public         bool
@@ -58,7 +61,15 @@ func (s *State) node(id, label, kind string, p Pt) {
 	if p.X != nil {
 		pub = hx(p)
 	}
-	s.Nodes = append(s.Nodes, Node{id, label, kind, pub})
+	s.Nodes = append(s.Nodes, Node{ID: id, Label: label, Kind: kind, Pub: pub})
+}
+func (s *State) info(id string, chain, secret [][2]string) {
+	for i := range s.Nodes {
+		if s.Nodes[i].ID == id {
+			s.Nodes[i].Chain = append(s.Nodes[i].Chain, chain...)
+			s.Nodes[i].Secret = append(s.Nodes[i].Secret, secret...)
+		}
+	}
 }
 func (s *State) edge(a, b, prim string, public bool) {
 	s.Edges = append(s.Edges, Edge{a, b, prim, public, s.Step + 1})
@@ -80,6 +91,12 @@ func (s *State) deposit(k int, from string, fromPub Pt) Step {
 	m := fmt.Sprintf("m%d", k)
 	s.node(m, fmt.Sprintf("Mixer %d", k), "mixer", Pt{})
 	s.edge(from, m, "mixer", true)
+	rk := [][2]string{}
+	for i, h := range hexes {
+		rk = append(rk, [2]string{fmt.Sprintf("ring[%d]", i), short(h)})
+	}
+	s.info(m, rk, [][2]string{{"real signer slot π", fmt.Sprint(pi)}, {"who knows π", "only the depositor"}})
+	s.info(from, [][2]string{{"deposited into", fmt.Sprintf("%s as ring[%d]", m, pi)}}, nil)
 	j := 0
 	for i := range ring {
 		if i == pi {
@@ -88,6 +105,7 @@ func (s *State) deposit(k int, from string, fromPub Pt) Step {
 		id := fmt.Sprintf("d%d_%d", k, j)
 		j++
 		s.node(id, "other depositor", "decoy", ring[i])
+		s.info(id, [][2]string{{"one-time key", short(hx(ring[i]))}, {"tx", "deposit into " + m}}, [][2]string{{"owner", "unknown to everyone but them"}})
 		s.edge(id, m, "mixer", true)
 	}
 	cr := [][2]string{{"ring size", fmt.Sprint(RING)}}
@@ -107,7 +125,7 @@ func (s *State) withdraw(k int, from, to string) Step {
 		ring = append(ring, unhx(h))
 	}
 	x := bi(s.X[k-1])
-	Qn, dn, R, _ := stealth(bi(s.D), unhx(s.Q))
+	Qn, dn, R, c := stealth(bi(s.D), unhx(s.Q))
 	msg := sha(ser(Qn))
 	c0, ss, I := sign(msg, ring, s.Pi[k-1], x)
 	ok := verify(msg, ring, c0, ss, I)
@@ -124,11 +142,16 @@ func (s *State) withdraw(k int, from, to string) Step {
 	s.X = append(s.X, dn.Text(16))
 	m := fmt.Sprintf("m%d", k)
 	s.node(to, "stealth "+to[1:], "stealth", Qn)
+	s.info(to, [][2]string{{"address Q′ = Q + c·G", short(hx(Qn))}, {"nonce R = e·G", short(hx(R))}, {"paid by", m}, {"authorised by", "ring signature c0 " + short(sj.C0)}, {"key image shown", short(ih)}},
+		[][2]string{{"shared secret c", short(c.Text(16))}, {"spend key d′ = d + c", "only Bob can compute"}, {"owner", "Bob (invisible on-chain)"}})
+	s.info(m, [][2]string{{fmt.Sprintf("key image #%d recorded", k), short(ih)}}, nil)
 	s.edge(m, to, "ring", true)
 	s.edge(from, to, "ring", false) // the TRUE pairing - never on-chain
 	for j := 0; j < RING-1; j++ {
 		id := fmt.Sprintf("o%d_%d", k, j)
-		s.node(id, "other recipient", "decoy", mulG(rs()))
+		dp := mulG(rs())
+		s.node(id, "other recipient", "decoy", dp)
+		s.info(id, [][2]string{{"one-time key", short(hx(dp))}, {"tx", "paid by " + m}}, [][2]string{{"owner", "unknown to everyone but them"}})
 		s.edge(m, id, "ring", true)
 	}
 	return Step{Prim: "ring", Title: "Withdraw with a ring signature", OK: &ok, Crypto: [][2]string{
@@ -148,6 +171,8 @@ func (s *State) advance() error {
 		Qp, dp, R, c := stealth(d, Q)
 		s.X = append(s.X, dp.Text(16))
 		s.node("s1", "stealth 1", "stealth", Qp)
+		s.info("s1", [][2]string{{"address Q′ = Q + c·G", short(hx(Qp))}, {"nonce R = e·G", short(hx(R))}, {"tx", "Alice → Q′ : 1 coin, R"}},
+			[][2]string{{"shared secret c", short(c.Text(16))}, {"spend key d′ = d + c", "only Bob can compute"}, {"owner", "Bob (invisible on-chain)"}})
 		s.edge("alice", "s1", "stealth", true)
 		st = Step{Prim: "stealth", Title: "Pay a one-time stealth address", Crypto: [][2]string{
 			{"Bob's public key Q=dG", short(hx(Q))}, {"Alice's nonce R=eG", short(hx(R))},
@@ -246,6 +271,8 @@ func main() {
 		s := &State{ID: hex.EncodeToString(sha(ser(mulG(rs())))[:6]), D: d.Text(16), Q: hx(mulG(d))}
 		s.node("alice", "Alice", "user", Pt{})
 		s.node("bob", "Bob", "user", mulG(d))
+		s.info("alice", [][2]string{{"role", "sender wallet"}, {"tx", "pays Q′₁ and publishes R"}}, [][2]string{{"keeps", "nonce e of each payment"}})
+		s.info("bob", [][2]string{{"master public Q = d·G", short(s.Q)}, {"note", "never appears on-chain"}}, [][2]string{{"master private d", "only Bob"}})
 		b, _ := json.Marshal(s)
 		db.Exec(`INSERT INTO sessions(id,state) VALUES($1,$2)`, s.ID, string(b))
 		out(w, s.view(), 201)

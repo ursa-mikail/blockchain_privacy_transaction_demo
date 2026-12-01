@@ -106,6 +106,14 @@ The contract stores every `I` (Postgres table `key_images`). A repeat tag is rej
 4. **Defeat graph heuristics** such as address reuse (common ownership) and direct-hop chains. Try both in the lab.
 5. **Stay trustless.** Key images let the pool stop theft without a trusted coordinator.
 
+## Exploring the demo
+
+- **Guided story vs Crowd, fast.** Story walks one coin through 5 hops with real signatures. Crowd simulates 8 users at once with Pause / 1× / 3× / Fast, to show why pool size is the privacy.
+- **Who does what, and why.** Every hop lists each actor's action and motivation, then a "Why it works" box with the algebra.
+- **Click any node** to open the Inspector: its on-chain data struct, and its off-chain secrets (blacked out in Observer view). Clicking a mixer highlights its ring members.
+- **How Bob's address changes** lists Q, then each one-time `Q′ = Q + c·G`, showing they look unrelated on-chain.
+- **Trajectory extras:** the off-chain "Bob shares Q" channel and the dotted lines showing Bob can derive every one-time key.
+
 ## What each lab toggle demonstrates
 
 | Toggle (off) | What the observer gains |
