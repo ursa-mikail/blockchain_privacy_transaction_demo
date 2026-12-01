@@ -47,6 +47,8 @@ flowchart LR
 
 ## The four primitives
 
+*Short versions here. The full derivations, with worked numbers, are in [The math, step by step](#the-math-step-by-step).*
+
 ### 1. Stealth address: a disposable inbox
 Bob has a long-term key pair `Q = dG`. For each payment Alice picks a random `e`, publishes `R = eG`, and both sides compute the same secret:
 
@@ -97,6 +99,166 @@ LSAG adds `I = x·Hp(P)`, a tag derived from the private key. It is the same eve
 | Signer | hidden | nothing |
 
 The contract stores every `I` (Postgres table `key_images`). A repeat tag is rejected: **double-spend protection without identity**.
+
+## The math, step by step
+
+Everything below is what `backend/crypto.go` does. Read it top to bottom once; each part builds on the last.
+
+### 0. Notation and the one hard problem
+
+| Symbol | Meaning |
+|---|---|
+| `G` | a public starting point on the elliptic curve (everyone knows it) |
+| `x` (lowercase) | a **private key**: a big secret number |
+| `P = x·G` (uppercase) | the matching **public key**: the point you get by adding `G` to itself `x` times |
+| `H(...)` | a hash function that turns anything into a number |
+| `Hp(P)` | a hash that turns a point into another point (here `H(P)·G`) |
+
+Two facts do all the work:
+
+1. **Going forward is easy, going back is infeasible.** Given `x`, computing `P = x·G` is fast. Given only `P` and `G`, finding `x` is the *discrete logarithm problem*, believed hopeless on a 256-bit curve.
+2. **Multiplication commutes.** `e·(d·G) = d·(e·G) = (e·d)·G`. Two people can reach the same point from different secrets. This is Diffie-Hellman.
+
+> **A toy you can check by hand.** To make the arithmetic visible, the examples below use a tiny group: numbers mod **101**, with `G = 1`, so the point `x·G` is just written `x`. This is *not secure* (here you could read `x` straight off `P`). It only shows that the algebra works. The Go code does the same steps on the real P-256 curve, where recovering `x` is infeasible.
+> The made-up hash is `H(a,b,…) = (7·(3a + 4b + 5c) + 11) mod 101`, and `Hp(P) = H(P, 1)`.
+
+### 1. Stealth address: why Alice and Bob agree without talking
+
+**Setup.** Bob has `d` (secret) and publishes `Q = d·G` once.
+
+**Alice (sender)** picks a fresh random `e` per payment and computes:
+
+```
+R  = e·G              published next to the payment
+c  = H(e·Q)           secret only she can compute (needs e and Q)
+Q′ = Q + c·G          the one-time address she pays
+```
+
+**Bob (receiver)** sees `R` on-chain and computes:
+
+```
+c  = H(d·R)           same c, because d·R = d·(e·G) = e·(d·G) = e·Q
+Q′ = Q + c·G          recognises the address as his
+d′ = d + c            his private key for it
+```
+
+**Why `d′` is the right key:** `d′·G = (d + c)·G = d·G + c·G = Q + c·G = Q′`. ∎
+
+**Toy numbers** (`d=17, Q=17`; Alice picks `e=23`):
+
+| Step | Alice | Bob |
+|---|---|---|
+| point sent | `R = 23` | reads `R = 23` |
+| shared point | `e·Q = 23·17 = 88` | `d·R = 17·23 = 88` ✓ same |
+| secret | `c = H(88) = 41` | `c = H(88) = 41` |
+| address | `Q′ = 17 + 41 = 58` | `Q′ = 58`, key `d′ = 17 + 41 = 58` |
+
+**Why an observer is stuck.** They see `R` and `Q′`. To get `c` they need `e·Q`, which needs `e` or `d`, and recovering either from `R` or `Q` is the discrete-log problem. Without `c` they cannot even tell that `Q′` is related to `Q`. Every new `e` gives an unrelated-looking `Q′`.
+
+### 2. Ring signature (LSAG): proving "one of us" without saying who
+
+**Goal.** A ring of `n` public keys `P₀…Pₙ₋₁`. Bob owns slot `π` (private key `x`). He signs message `m` so that anyone can check "someone in this ring signed" and nobody learns `π`.
+
+**The idea in one sentence.** Build a loop of challenges where each slot's challenge is a hash of the previous slot's result. The loop can be *walked forward* by anyone, but *closing* it needs one slot where you solve for a value, and only the owner of a private key can do that.
+
+**What each slot does.** Given incoming challenge `cᵢ` and response `sᵢ`:
+
+```
+Lᵢ = sᵢ·G     + cᵢ·Pᵢ
+Rᵢ = sᵢ·Hp(Pᵢ) + cᵢ·I
+c(i+1) = H(m, Lᵢ, Rᵢ)
+```
+
+(`I` is the key image, section 3. Ignore it for now: the `L` line is the core.)
+
+**Signing (Bob, slot π):**
+
+1. Pick a random `u`. Compute `L_π = u·G` and `R_π = u·Hp(P_π)`. Hash them to get `c(π+1)`.
+2. Walk forward around the ring. For every *other* slot pick a **random** `sᵢ`, compute `Lᵢ, Rᵢ`, then the next challenge. (No private key needed: `Pᵢ` is public.)
+3. You arrive back at slot π with a challenge `c_π` that is already fixed. Now **solve** for his response:
+
+```
+s_π = u − c_π·x
+```
+
+**Verifying (anyone):** start from `c₀`, walk all `n` slots computing `Lᵢ, Rᵢ`, and check you land back on `c₀`.
+
+**Why the loop closes at Bob's slot** (this is the whole trick):
+
+```
+L_π = s_π·G + c_π·P_π
+    = (u − c_π·x)·G + c_π·(x·G)
+    = u·G − c_π·x·G + c_π·x·G
+    = u·G          ← exactly the L_π he started with  ∎
+```
+
+The `R` line closes the same way using `Hp(P_π)` in place of `G`.
+
+**Toy numbers.** Ring `P = [55, 40, 72]`, Bob is slot `π = 1` with `x = 40`, message `m = 9`, `u = 29`.
+
+| Step | Slot | Calculation | Result |
+|---|---|---|---|
+| start | 1 | `L = u = 29`, `R = 29·Hp(40) = 29·71` | `L=29, R=39` → `c₂ = H(9,29,39) = 54` |
+| walk | 2 | random `s₂=61`: `L = 61 + 54·72`, `R = 61·36 + 54·I` | `L=10, R=16` → `c₀ = H(9,10,16) = 30` |
+| walk | 0 | random `s₀=83`: `L = 83 + 30·55`, `R = 83·83 + 30·I` | `L=16, R=78` → `c₁ = H(9,16,78) = 45` |
+| **close** | 1 | `s₁ = u − c₁·x = 29 − 45·40 = −1771` | `s₁ = 47` (mod 101) |
+
+Verifier starting at `c₀ = 30`: slot 0 → `c₁ = 45`; slot 1: `L = 47 + 45·40 = 29`, `R = 39` → `c₂ = 54`; slot 2 → `c₀ = 30`. **Back at 30. ✓** Valid.
+
+(`I = 12` here; see section 3.)
+
+**Why it hides Bob.** In the finished signature, every `sᵢ` looks like a random number. The decoys' are random by construction, and Bob's `s_π = u − c·x` is also uniformly random because `u` was random. Nothing marks which `s` was *solved for* versus *picked*.
+
+**Why it cannot be forged.** Someone without any ring private key has no slot where they can solve for `s`: closing the loop would mean inverting the hash or solving discrete log. So a valid loop proves some ring member signed.
+
+### 3. Key image: a tag that catches repeats but not people
+
+Ring signatures alone have a hole: Bob could sign twice with the same key, and the two signatures look unrelated. The fix is one extra value:
+
+```
+I = x·Hp(P)      the key image, published with the signature
+```
+
+**Three properties:**
+
+- **Deterministic (linkable).** Same `x` always gives the same `I`. Sign twice, and the contract sees the same tag twice and rejects the second.
+- **Anonymous.** `I` is a point built from `x` and `Hp(P)`. Telling *which* ring key it belongs to means testing "is `I = x·Hp(Pᵢ)`?" for unknown `x`, which is the same hard problem again.
+- **Unfakeable.** That is what the `R` line is for. The loop uses `cᵢ` and `sᵢ` in *both* equations. The `L` equation ties them to `x` through `G`; the `R` equation ties them to `I` through `Hp(P)`. They only both close if `I = x·Hp(P_π)` for the *same* `x`. A different `I` breaks the loop:
+
+```
+R_π = s_π·Hp(P_π) + c_π·I
+    = (u − c_π·x)·Hp(P_π) + c_π·x·Hp(P_π)
+    = u·Hp(P_π)        ← matches the start only if I = x·Hp(P_π)  ∎
+```
+
+**Toy numbers:** `Hp(40) = H(40,1) = 71`, so `I = 40·71 = 2840 ≡ 12 (mod 101)`. Re-signing a different message with `x = 40` gives `I = 12` again. That repeat is what `key_images` rejects.
+
+**Double-spend demo, mapped:** the "Try to cheat" button signs a *new* message with the same `x`. The signature verifies (valid loop), but `I` is already in the table, so it is rejected. With key images off, nothing checks, and the pool pays twice.
+
+### 4. Mixer: how the pieces compose into odds
+
+1. **Deposit.** The contract stores a public key `Pᵢ` per depositor. Nothing secret is revealed, so deposits leak nothing.
+2. **Withdraw.** The recipient supplies a fresh stealth payout address `Q′`, signs `m = H(Q′)` with a ring signature, and attaches `I`. Binding `m` to `Q′` means an eavesdropper cannot redirect the payout.
+3. **Contract checks:** loop closes (an authorised key signed), `I` is new (not spent), then it pays `Q′` and stores `I`.
+
+**Observer's odds.** Each withdrawal could belong to any of the `n` ring members equally, so a guess is right with probability `1/n`. Hops use fresh stealth keys, rings and key images, so they are independent and multiply:
+
+```
+ring 5, one mixer:   1/5       = 20 %
+ring 5, two mixers:  1/5 × 1/5 = 1/25 = 4 %
+ring 8, two mixers:  1/64      (Crowd view)
+```
+
+### 5. Where each step lives in the code
+
+| Math | Function (`backend/`) |
+|---|---|
+| `R=eG`, `c=H(eQ)`, `Q′=Q+cG`, `d′=d+c` | `stealth()` in `crypto.go` |
+| `I = x·Hp(P)`, challenge loop, `s_π = u − c·x` | `sign()` in `crypto.go` |
+| walk the loop, compare with `c₀` | `verify()` in `crypto.go` |
+| store `I`, reject repeats | `withdraw()` / `replay()` in `main.go`, table `key_images` |
+
+---
 
 ## Why hop at all?
 
