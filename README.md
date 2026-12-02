@@ -153,6 +153,47 @@ d′ = d + c            his private key for it
 | secret | `c = H(88) = 41` | `c = H(88) = 41` |
 | address | `Q′ = 17 + 41 = 58` | `Q′ = 58`, key `d′ = 17 + 41 = 58` |
 
+#### Reading the diagram from the article
+
+The article's picture (Bob and Alice, nonce `e`, `P = eQ`, "shared secret = (ed)G", `Q′ = (Q+c)G`, new private key `d + c`) is the same idea. Here is how it maps, line by line.
+
+**Roles are swapped.** In the diagram **Alice is the receiver** (she owns `d` and `Q = dG`) and **Bob is the sender** (he picks the nonce `e`). In this README and the demo, **Alice sends and Bob receives**. Only the names differ.
+
+| Diagram | This README / the code | Meaning |
+|---|---|---|
+| receiver private key `d` | `d` | secret, never shared |
+| receiver public key `Q = dG` | `Q = d·G` | shared once |
+| sender nonce `e` | `e` | fresh random number per payment |
+| sender sends `P` | sends `R = e·G` | the nonce, in point form |
+| sender's secret `c = eQ` | `c = H(e·Q)` | sender computes with `e` |
+| receiver's secret `c = dP` | `c = H(d·R)` | receiver computes with `d` |
+| "shared secret = (ed)G" | `e·Q = d·R = (e·d)·G` | the point both sides reach |
+| receipt address `Q′ = (Q+c)G` | `Q′ = Q + c·G` | one-time address |
+| new private key `d + c` | `d′ = d + c` | receiver's key for `Q′` |
+
+```
+   RECEIVER                                   SENDER
+   d (secret)                                 e (random nonce)
+   Q = d·G  ───────────── Q ───────────────►
+                                              R = e·G
+            ◄──────────── R ────────────────
+   shared point:  d·R = d·(e·G)               shared point:  e·Q = e·(d·G)
+                  = (d·e)·G        ══ equal ══               = (e·d)·G
+   c  = H(shared point)                        c  = H(shared point)
+   d′ = d + c   (spend key)                    Q′ = Q + c·G  (pay here)
+```
+
+**Two small corrections to the diagram (and the article text).**
+
+1. **`P` must be `e·G`, not `e·Q`.** If the sender sends `P = e·Q`, the receiver's `d·P = d·e·Q = d²e·G`, which is *not* the sender's `e·Q = e·d·G`. The two sides would disagree. Sending `e·G` fixes it, because `d·(e·G) = e·(d·G)`. Toy check (mod 101, `d=17, Q=17, e=23`):
+
+   | | sender | receiver |
+   |---|---|---|
+   | as drawn (`P = e·Q = 88`) | `e·Q = 88` | `d·P = 17·88 = 82` ✗ differs |
+   | fixed (`R = e·G = 23`) | `e·Q = 88` | `d·R = 17·23 = 88` ✓ same |
+
+2. **`c` is a number, `Q′` is a point.** The diagram writes the shared secret as the point `(ed)G` and also as `c`, then writes `Q′ = (Q+c)G`. Cleaned up: hash the shared *point* into a number `c = H((ed)G)`, then `Q′ = Q + c·G`. Hashing also stops the raw shared point leaking and keeps `c` from being reused for anything else.
+
 **Why an observer is stuck.** They see `R` and `Q′`. To get `c` they need `e·Q`, which needs `e` or `d`, and recovering either from `R` or `Q` is the discrete-log problem. Without `c` they cannot even tell that `Q′` is related to `Q`. Every new `e` gives an unrelated-looking `Q′`.
 
 ### 2. Ring signature (LSAG): proving "one of us" without saying who
